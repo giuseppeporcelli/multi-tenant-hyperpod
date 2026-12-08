@@ -24,7 +24,7 @@ The architecture is structured as a layered flow from left to right, connecting 
 
 **Linux user and group management (center).** At the cluster boundary, Linux users and groups enforce access control. Each team maps to a Linux group, and each user has a unique UID. The group membership, combined with Slurm's `AllowGroups` directive, determines which partitions each team can access. These users and groups are provisioned by the managed `sagemaker-user-management` cluster extension — or, for organization-specific needs, by lifecycle scripts or a custom AMI (see "User Provisioning with the Managed User Management Extension" later in this post).
 
-**HyperPod Slurm cluster (right side).** The cluster itself is depicted with a head node (controller), login nodes, and compute nodes organized into partitions. HyperPod Observability provides monitoring and dashboards across the cluster. Below, the cluster is partitioned into Partition A (Team A) and Partition B (Team B). The `AllowGroups` Slurm directive on each partition restricts job submission to the corresponding team's Linux group, providing workload isolation.
+**HyperPod Slurm cluster (right side).** The cluster itself is depicted with a head node (controller), login nodes, and compute nodes organized into partitions. HyperPod Observability, through the managed `sagemaker-observability` extension, provides monitoring and dashboards across the cluster. Below, the cluster is partitioned into Partition A (Team A) and Partition B (Team B). The `AllowGroups` Slurm directive on each partition restricts job submission to the corresponding team's Linux group, providing workload isolation.
 
 **Storage (bottom).** Beneath the cluster, the architecture shows two storage tiers. The first is a POSIX-compliant file system (FSx for Lustre or OpenZFS) organized into per-team shared directories (`/fsx/TeamA`, `/fsx/TeamB`) and per-user home directories (`/home/User1`, `/home/User2`). The second is per-team or shared Amazon S3 buckets for object storage, governed by the team's IAM execution role.
 
@@ -457,13 +457,49 @@ For object storage, access to S3 buckets from the cluster can be managed through
 
 ## HyperPod Observability
 
-Visibility into cluster health, workload performance, and resource utilization is essential for all teams. HyperPod Observability provides built-in monitoring and dashboarding capabilities through Amazon Managed Grafana.
+Visibility into cluster health, workload performance, and resource utilization is essential for all teams. Metrics are collected by the managed **`sagemaker-observability` cluster extension** (generally available since November 2026) — the companion to the user management extension used earlier in this post. You install it once through the API or the SageMaker AI console, and HyperPod runs the right exporters on each node type and keeps them consistent across scale-ups and node replacements. Metrics are sent to Amazon CloudWatch (the default) or Amazon Managed Service for Prometheus, and the console can attach an Amazon Managed Grafana workspace with pre-built **Clusters** and **Jobs** dashboards, so you don't build dashboards from scratch.
+
+### Installing the observability extension
+
+Install the extension with a single `create-cluster-extension` call. With no configuration, metrics go to Amazon CloudWatch, which requires no Prometheus workspace:
+
+```bash
+aws sagemaker create-cluster-extension \
+  --cluster-arn <cluster-arn> \
+  --extension-name sagemaker-observability \
+  --configuration-values '{}'
+```
+
+To send metrics to Amazon Managed Service for Prometheus instead, set the workspace's remote-write URL:
+
+```bash
+aws sagemaker update-cluster-extension \
+  --cluster-arn <cluster-arn> \
+  --extension-arn <observability-extension-arn> \
+  --configuration-values '{"prometheus":{"remoteWriteUrl":"https://aps-workspaces.us-west-2.amazonaws.com/workspaces/ws-11111111-2222-3333-4444-555555555555/api/v1/remote_write"}}'
+```
+
+Each node runs only the components relevant to its role: node metrics everywhere, GPU (NVIDIA DCGM) metrics on GPU compute nodes, EFA network metrics on EFA-equipped compute nodes, Slurm **job** metrics on compute nodes, and Slurm **cluster** metrics on the controller — plus optional NVIDIA Collective Communications Library (NCCL) metrics and optional host profiling (eBPF CPU flame graphs sent to Amazon CloudWatch Profiles). Collection levels (`BASIC`/`ADVANCED`/`DISABLED`) and the collection interval are configurable per metric type, and updates are applied as a JSON merge patch, so a later change restarts only the components whose settings changed.
+
+For IAM, the cluster execution role needs `cloudwatch:PutMetricData` for CloudWatch metrics (and `cloudwatch:PutProfileRecords` for host profiling), or `aps:RemoteWrite` on the workspace for Amazon Managed Service for Prometheus; the AWS managed policy `AmazonSageMakerClusterInstanceRolePolicy` covers the CloudWatch actions. As with the user management extension, treat `CreateClusterExtension`/`UpdateClusterExtension`/`DeleteClusterExtension` as administrator permissions and **do not** grant them to the cluster execution role.
+
+![Installing the Amazon SageMaker HyperPod observability extension from the Extensions tab](images/observability/extensions-tab-observability.png)
+
+<!-- TODO (screenshot): capture the cluster's Extensions tab with the "Amazon SageMaker HyperPod observability" card installed and Active (status, version, ARN), or the Install form showing metric levels and the metric-store choice. -->
+
+### Per-team visibility with the Jobs dashboard
+
+The pre-built **Jobs** dashboard ties each job's resource usage back to the job itself and lets you filter by cluster, job ID, job name, partition, **user**, and **account** — which map directly onto this post's Slurm accounts (`teama`, `teamb`) and partitions (`partition-team-a`, `partition-team-b`). That is how each team sees only its own GPU/CPU utilization, GPU memory, job states, and NCCL metrics, giving a live, per-tenant view that complements the historical per-team attribution from Slurm accounting. The **Clusters** dashboard provides the cluster-wide health view (instance and GPU health, node states, job queues, scheduler activity) for operators.
+
+![Grafana Jobs dashboard filtered to a single team's Slurm account](images/observability/grafana-jobs-dashboard-team.png)
+
+<!-- TODO (screenshot): capture the pre-built Jobs dashboard in Amazon Managed Grafana with the account/partition variable set to one team (e.g. teama / partition-team-a), showing per-job GPU utilization. -->
 
 ### Configuring Team Access to Grafana
 
 Teams need access to observability dashboards to monitor their workloads, troubleshoot performance issues, and understand resource consumption. However, in a multi-tenant environment, this access should typically be read-only:
 
-1. **Configure Identity Center authentication for Amazon Managed Grafana** — In the Amazon Managed Grafana console, navigate to Authentication and enable AWS IAM Identity Center. This allows users to sign in to Grafana with the same corporate credentials they use for SageMaker Studio.
+1. **Configure Identity Center authentication for Amazon Managed Grafana** — An Amazon Managed Grafana workspace requires AWS IAM Identity Center or SAML for user authentication. In the Amazon Managed Grafana console, enable AWS IAM Identity Center so users sign in to Grafana with the same corporate credentials they use for SageMaker Studio. (For the Amazon CloudWatch metric store, the workspace must run Grafana version 12 or later, because the dashboards use the Amazon Managed Service for Prometheus data source plugin.)
 
 2. **Assign team groups as Viewers** — Map the Identity Center groups (TeamA, TeamB) to the Grafana Viewer role. This grants team members read-only access to dashboards and metrics without the ability to modify dashboards or data sources.
 
@@ -471,7 +507,11 @@ Teams need access to observability dashboards to monitor their workloads, troubl
 
 4. **Team-specific dashboards** — Consider creating dedicated dashboards that filter data by partition or user/group, allowing each team to see only their own workload metrics. Amazon Managed Grafana supports Grafana Teams (a Grafana-native RBAC concept, distinct from the organizational teams in this architecture), which can be mapped from Identity Center groups to restrict dashboard visibility and provide an additional layer of data isolation.
 
-Learn more: [SageMaker HyperPod cluster resources monitoring](https://docs.aws.amazon.com/sagemaker/latest/dg/sagemaker-hyperpod-cluster-observability-slurm.html)
+### When to use lifecycle scripts instead
+
+Use the managed `sagemaker-observability` extension for the common metrics stack — node, GPU, network, and Slurm job and cluster metrics — which must match on every node and changes over the life of the cluster. Use lifecycle scripts or a custom AMI for organization-specific monitoring agents. Don't run both: do not set `enable_observability = True` in a lifecycle `config.py` on a cluster that also has the observability extension, because the lifecycle-script exporters and the extension would compete for the same ports (9100, 9400, 9109). To migrate from the lifecycle-script path, set `enable_observability = False`, remove the old exporter containers from every node, and then install the extension.
+
+Learn more: [Setting up observability with the SageMaker HyperPod observability extension](https://docs.aws.amazon.com/sagemaker/latest/dg/sagemaker-hyperpod-cluster-observability-slurm-extension.html) and [SageMaker HyperPod cluster resources monitoring](https://docs.aws.amazon.com/sagemaker/latest/dg/sagemaker-hyperpod-cluster-observability-slurm.html).
 
 ## Conclusion
 
@@ -946,7 +986,7 @@ This appendix documents the current limitations and gaps identified in the multi
 
 **Impact:** Without team-based dashboard isolation, all Viewer-level users may see all dashboards, including those showing metrics from other teams' partitions. While the data in the dashboards can be filtered by partition or user, the dashboards themselves may be visible to all teams.
 
-**Workaround:** Create partition-filtered dashboards and rely on Grafana folder permissions to organize team-specific dashboards. Alternatively, use Grafana's variable-based filtering to ensure that each user only sees data from their own partition, even if the dashboards are shared.
+**Workaround:** Create partition-filtered dashboards and rely on Grafana folder permissions to organize team-specific dashboards. The pre-built **Jobs** dashboard that ships with the `sagemaker-observability` extension supports variable-based filtering by account, partition, and user, which is the first-class way to scope a shared dashboard's data to a single team even though the dashboard itself remains visible to all Viewers. Combine this per-account filtering with Grafana folder permissions (or Grafana Teams, once the Identity Center auto-assignment is validated) for both data-level and visibility-level isolation.
 
 ## Gap 6: Per-User IAM Role on Cluster Sessions
 
