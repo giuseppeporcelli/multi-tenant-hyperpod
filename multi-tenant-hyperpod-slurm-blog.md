@@ -6,7 +6,7 @@ Amazon SageMaker HyperPod is a purpose-built AI service that simplifies the mana
 
 As organizations scale their gen AI operations, a common challenge emerges: multiple teams within the same company need shared access to expensive GPU clusters while maintaining security boundaries, resource fairness, and operational independence. A data science team training large language models, a computer vision group running inference workloads, and a research team experimenting with new architectures — all may need access to the same HyperPod cluster. Without a well-designed multi-tenant architecture, organizations face uncontrolled resource consumption, weak isolation between teams, and administrative overhead that slows down innovation.
 
-In this post, we present a reference architecture for building a multi-tenant environment on Amazon SageMaker HyperPod with Slurm. This architecture leverages AWS Identity Center for centralized authentication, flexible user provisioning (via the managed `sagemaker-user-management` Extensions API, or a self-hosted extensions scripts flow for SSSD-federated or local POSIX users), Slurm partitions for workload isolation, and Linux user/group permissions for access control. By the end of this guide, you will have a clear blueprint for enabling multiple teams to securely and efficiently share a single HyperPod Slurm cluster.
+In this post, we present a reference architecture for building a multi-tenant environment on Amazon SageMaker HyperPod with Slurm. This architecture leverages AWS Identity Center for centralized authentication, the managed `sagemaker-user-management` cluster extension for declarative user and group provisioning, Slurm partitions for workload isolation, and Linux user/group permissions for access control. By the end of this guide, you will have a clear blueprint for enabling multiple teams to securely and efficiently share a single HyperPod Slurm cluster.
 
 ## Architecture Overview
 
@@ -15,14 +15,14 @@ The following diagram illustrates the high-level architecture of a multi-tenant 
 ![Multi-tenant HyperPod Slurm Architecture](images/multi-tenant-hp-slurm.jpg)
 
 <!-- TODO (diagram): regenerate images/multi-tenant-hp-slurm.jpg to replace
-     any "Lifecycle Scripts" labels with "Extensions API / Extensions Scripts". -->
+     any "Lifecycle Scripts" labels with "User Management Extension". -->
 
 
 The architecture is structured as a layered flow from left to right, connecting user identity through authorization controls and into isolated workload partitions on the cluster.
 
 **Users and authentication (left side).** On the far left, individual users from each team (User 1 from Team A, User 2 from Team B) interact with the system. Users authenticate through the AWS IAM Identity Center Portal, which federates with an external identity provider (such as Microsoft Entra ID) shown at the bottom-left. They then authenticate using `aws sso login` and start an SSM session to the cluster's login node. The `SSMSessionRunAs` attribute configured in the identity provider ensures that SSM sessions are launched with the correct Linux username matching the user's identity.
 
-**Linux user and group management (center).** At the cluster boundary, Linux users and groups enforce access control. Each team maps to a Linux group, and each user has a unique UID. The group membership, combined with Slurm's `AllowGroups` directive, determines which partitions each team can access. The identity source — whether declared via the managed `sagemaker-user-management` Extensions API, or materialized by self-hosted extensions scripts (for example, `extensions.sh` invoking `add_users.sh` against a provided `shared_users.txt` CSV, or configuring SSSD against a corporate directory) — is a deployment choice (see "User Provisioning: Choose Your Identity Source" later in this post).
+**Linux user and group management (center).** At the cluster boundary, Linux users and groups enforce access control. Each team maps to a Linux group, and each user has a unique UID. The group membership, combined with Slurm's `AllowGroups` directive, determines which partitions each team can access. These users and groups are provisioned by the managed `sagemaker-user-management` cluster extension — or, for organization-specific needs, by lifecycle scripts or a custom AMI (see "User Provisioning with the Managed User Management Extension" later in this post).
 
 **HyperPod Slurm cluster (right side).** The cluster itself is depicted with a head node (controller), login nodes, and compute nodes organized into partitions. HyperPod Observability provides monitoring and dashboards across the cluster. Below, the cluster is partitioned into Partition A (Team A) and Partition B (Team B). The `AllowGroups` Slurm directive on each partition restricts job submission to the corresponding team's Linux group, providing workload isolation.
 
@@ -111,171 +111,132 @@ The foundation of Slurm-level isolation is the Linux user and group model. Each 
 
 4. **Home directory permissions** — Each user's home directory is typically created at mode `750`, making it readable by other members of the same team group. If you need complete isolation between team members — so that no user can read another's home directory — set the home-directory mode to `700` instead. Home directories live under `/fsx/<username>` on the shared FSx volume so they are consistent across nodes.
 
-5. **Consistency across nodes** — The same users and groups must exist on all cluster nodes (head node, compute nodes, login nodes) to ensure that Slurm can correctly schedule and execute jobs under the appropriate identity. The different provisioning options achieve this differently: self-hosted extensions scripts write identical users on every node during `OnInitComplete` provisioning (and SSSD-backed configurations read from a central directory on every node automatically); the managed `sagemaker-user-management` Extensions API uses control-plane sweepers to keep every node — including scale-ups and replacements — converged to the declared roster.
+5. **Consistency across nodes** — The same users and groups must exist on all cluster nodes (head node, compute nodes, login nodes) to ensure that Slurm can correctly schedule and execute jobs under the appropriate identity. The managed `sagemaker-user-management` cluster extension handles this automatically: HyperPod applies the declared users and groups to every node and keeps every node — including scale-ups and replacements — converged to the desired state, so there is no per-node action to add or remove a user.
 
 This approach creates a direct mapping between the corporate identity (managed in Entra ID and Identity Center) and the Linux identities on the cluster (which Slurm uses for job scheduling and file system permissions).
 
-### User Provisioning: Choose Your Identity Source
+### User Provisioning with the Managed User Management Extension
 
-There is more than one way to put the right Linux users and groups on each cluster node. Two production-ready paths are available; pick the one that fits your operating model. Both can be used alongside the same AWS Identity Center authentication story — they differ only in how the Linux identities are materialized on each node.
+SageMaker HyperPod provides a managed **`sagemaker-user-management` cluster extension** that owns the Linux users and groups on every node. You declare who should exist, which groups they belong to, and who can SSH and use `sudo` on each node type — once, through the API or the SageMaker AI console. HyperPod validates the configuration up front against the extension's schema, records it as the desired state on the cluster, and applies it to every node, including nodes added by scale-up or replacement. Each node reports whether the extension applied and whether it's healthy. This replaces hand-maintained user rosters and per-node provisioning scripts for the user-management layer, so no one has to connect to individual nodes or re-run scripts to add or remove a user.
 
-#### Path A — Managed Extensions API (`sagemaker-user-management`, recommended)
+#### What the extension manages
 
-The managed path is API-driven and declarative. The admin states the roster once on the cluster record and the framework propagates it to every node. There is no S3 bundle to host and no per-node action for scale-ups or replacements.
+- **Users and groups with identical UIDs/GIDs on every node** — the foundation for the `AllowGroups` partition isolation and POSIX file permissions described later in this post.
+- **SSH and sudo access per node type** — each group names the node types (`controller`, `login`, `compute`) where its members can sign in over SSH and where they get passwordless `sudo`.
+- **Registration of users with Slurm accounting** — users are associated with Slurm accounting so that jobs are attributed correctly (the account hierarchy and chargeback mechanics are unchanged — see "Slurm Accounting" below).
+- **Optional Active Directory integration over LDAPS** — connect the cluster to a corporate directory such as AWS Directory Service for Microsoft Active Directory; the directory remains the source of truth.
 
-The admin declares `userSources` on the cluster via `aws sagemaker create-cluster-extension` (or `update-cluster-extension`) with the extension name `sagemaker-user-management`. Two source types are supported in v1, and they can be combined in a single `userSources` list:
+#### Two user sources — use either or both
 
-- **`localUsers`** — an inline roster (`username`, `uid`, optional `slurmAccounts`, `homeDirectory`, `sshPublicKey`), plus optional source-level `slurmAccount` and `sharedFilesystemMount`. The framework creates POSIX users, home directories on the shared filesystem, SSH keypairs, and Slurm accounting associations on the controller.
-- **`activeDirectory`** — LDAPS connection details (URI, search base, bind DN) plus Secrets-Manager ARNs for the bind password and the LDAPS CA. The framework configures SSSD on every node; Active Directory remains the source of truth and no local accounts are created. Optional fields let you set `useFullyQualifiedNames`, `sshAllowGroups`, and `sudoersGroups` per node role.
+- **`localUsers`** — groups and users you list inline in the configuration. HyperPod creates the POSIX users and groups with the IDs you specify, provisions home directories on the shared file system, and gives each user the default Slurm root account.
+- **`ldap`** — connection details for an Active Directory / LDAP directory reached over LDAPS. HyperPod configures the cluster to resolve identities from the directory; no local accounts are created for these users.
 
-Every `Create`/`Update` is a full restatement of `userSources`, never a delta. The control plane stores it as desired-state on the cluster record and reconciles each node continuously, so a scaled-up or replaced node converges to the same effective roster as every other node with no re-run.
+You can declare both sources in a single configuration — for example, directory-backed researchers plus a handful of local administrator or partner-lab accounts.
 
-**Create local users** — immediately after `create-cluster`, without waiting for `InService`:
+#### Prerequisites
+
+- A HyperPod Slurm cluster on the **November 2, 2026 HyperPod AMI or later**, with **continuous provisioning enabled**.
+- A **shared file system** (for example, Amazon FSx for Lustre) for home directories.
+- The cluster **execution role** needs access to the destinations the extension reads — `secretsmanager:GetSecretValue` for the Active Directory secrets, plus `kms:Decrypt` on the key if those secrets use a customer-managed AWS KMS key.
+- Treat `CreateClusterExtension`, `UpdateClusterExtension`, and `DeleteClusterExtension` as **administrator permissions**. An extension runs software as root on every node, so **do not grant these APIs to the cluster execution role** — every user who can sign in to a node can use that role's credentials.
+
+#### Declaring users and access — local users
+
+The following configuration maps this post's tenants — the `Admin` group plus the per-team `TeamA` and `TeamB` groups — onto the extension. Each group's `ssh` and `sudo` rules name the node types where the rule applies. Here, admins can sign in everywhere and hold `sudo` on every node type, while team members can sign in to the login and compute nodes but get no `sudo`:
+
+```json
+{
+  "sharedFilesystemMount": "/fsx",
+  "userSources": {
+    "localUsers": {
+      "groups": [
+        { "name": "Admin", "gid": 3000,
+          "ssh":  [ { "nodeTypes": ["controller", "login", "compute"] } ],
+          "sudo": [ { "nodeTypes": ["controller", "login", "compute"] } ] },
+        { "name": "TeamA", "gid": 3001,
+          "ssh":  [ { "nodeTypes": ["login", "compute"] } ] },
+        { "name": "TeamB", "gid": 3002,
+          "ssh":  [ { "nodeTypes": ["login", "compute"] } ] }
+      ],
+      "users": [
+        { "username": "mayank",      "uid": 2001, "groups": ["Admin"] },
+        { "username": "user1-teama", "uid": 2101, "groups": ["TeamA"] },
+        { "username": "user2-teamb", "uid": 3101, "groups": ["TeamB"] }
+      ]
+    }
+  }
+}
+```
+
+Install it with a single `create-cluster-extension` call (and apply later changes with `update-cluster-extension`):
 
 ```bash
 aws sagemaker create-cluster-extension \
   --cluster-arn <cluster-arn> \
   --extension-name sagemaker-user-management \
-  --configuration-values '{
-    "sharedFilesystemMount": "/fsx",
-    "userSources": [
-      { "type": "localUsers",
-        "slurmAccount": "research",
-        "users": [
-          { "username": "user1-teama", "uid": 20001 },
-          { "username": "user2-teamb", "uid": 30001 }
-        ]
-      }
-    ]
-  }'
+  --configuration-values file://user-management.json
 ```
 
-**Federate with Active Directory** — one `activeDirectory` source; SSSD resolves users at login; credentials are Secrets Manager ARNs:
+Access is explicit: after the extension is installed, only the groups that grant SSH access — along with the default `ubuntu` user — can sign in. The local users get the IDs, home directories, and default Slurm root account you declared.
 
-```bash
-aws sagemaker update-cluster-extension \
-  --cluster-arn <cluster-arn> \
-  --extension-name sagemaker-user-management \
-  --configuration-values '{
-    "userSources": [
-      { "type": "activeDirectory",
-        "ldapUri": ["ldaps://nlb-ds-xyzxyz.elb.us-west-2.amazonaws.com"],
-        "ldapSearchBase": "dc=hyperpod,dc=example,dc=com",
-        "ldapDefaultBindDn": "CN=ReadOnly,OU=Users,DC=hyperpod,DC=example,DC=com",
-        "ldapDefaultAuthtokSecretArn": "arn:aws:secretsmanager:us-west-2:111122223333:secret:ad-readonly-AbCdEf",
-        "ldapTlsCacertSecretArn":    "arn:aws:secretsmanager:us-west-2:111122223333:secret:ldaps-cert-GhIjKl",
-        "domain": "hyperpod.example.com",
-        "useFullyQualifiedNames": "ENABLED",
-        "sshAllowGroups": {
-          "controller": ["ClusterAdmin", "ubuntu"],
-          "login":      ["ClusterAdmin", "ClusterDev", "ubuntu"],
-          "compute":    ["ClusterAdmin", "ClusterDev", "ubuntu"]
-        }
-      }
-    ]
-  }'
-```
+#### Declaring users and access — Active Directory
 
-**Local admins plus AD researchers** — two sources in one list; `useFullyQualifiedNames=ENABLED` prevents local-vs-directory username collisions:
-
-```bash
-aws sagemaker update-cluster-extension \
-  --cluster-arn <cluster-arn> \
-  --extension-name sagemaker-user-management \
-  --configuration-values '{
-    "sharedFilesystemMount": "/fsx",
-    "userSources": [
-      { "type": "localUsers",
-        "users": [
-          { "username": "hpadmin", "uid": 2100,
-            "sshPublicKey": "ssh-ed25519 AAAA...AdminKeyOnly admin@ops" }
-        ]
-      },
-      { "type": "activeDirectory",
-        "ldapUri": ["ldaps://nlb-ds-xyzxyz.elb.us-west-2.amazonaws.com"],
-        "ldapSearchBase": "dc=hyperpod,dc=example,dc=com",
-        "ldapDefaultBindDn": "CN=ReadOnly,OU=Users,DC=hyperpod,DC=example,DC=com",
-        "ldapDefaultAuthtokSecretArn": "arn:aws:secretsmanager:us-west-2:111122223333:secret:ad-readonly-AbCdEf",
-        "ldapTlsCacertSecretArn":    "arn:aws:secretsmanager:us-west-2:111122223333:secret:ldaps-cert-GhIjKl",
-        "domain": "hyperpod.example.com",
-        "useFullyQualifiedNames": "ENABLED"
-      }
-    ]
-  }'
-```
-
-Choose Path A when you are starting a new deployment, want a declarative API as the source of truth, or want to mix local admins with directory-federated researchers in one list.
-
-#### Path B — Self-hosted extensions scripts (`extensions.sh` + `config.py`)
-
-The self-hosted path is appropriate when you need deeper control than the managed API currently offers, or you already run a curated extensions bundle today.
-
-**Deployment contract.** Unlike legacy LifeCycleScripts, extensions scripts hook the `OnInitComplete` phase of node provisioning, not `OnCreate`. The HyperPod host agent still provisions each node natively; `extensions.sh` layers on only what the agent doesn't do. The cluster's `LifeCycleConfig` points at an S3 prefix containing `extensions.sh`, `config.py`, and the per-feature scripts in `extensions/`:
+To federate with a corporate directory instead, declare an `ldap` source. The directory remains the source of truth; HyperPod resolves identities from it and applies the per-group SSH/sudo rules via `ldapGroups`. Credentials are passed as Secrets Manager ARNs, never inline:
 
 ```json
-"LifeCycleConfig": {
-    "SourceS3Uri": "s3://<bucket>/extensions/",
-    "OnInitComplete": "extensions.sh"
+{
+  "sharedFilesystemMount": "/fsx",
+  "userSources": {
+    "ldap": {
+      "ldapUri": ["ldaps://ad.example.com"],
+      "ldapSearchBase": "dc=example,dc=com",
+      "ldapDefaultBindDn": "CN=ReadOnly,OU=Users,DC=example,DC=com",
+      "ldapDefaultAuthtokSecretArn": "arn:aws:secretsmanager:us-west-2:111122223333:secret:ad-readonly-AbCdEf",
+      "ldapTlsCacertSecretArn":      "arn:aws:secretsmanager:us-west-2:111122223333:secret:ldaps-ca-GhIjKl",
+      "domain": "example.com",
+      "useFullyQualifiedNames": "ENABLED",
+      "ldapGroups": [
+        { "name": "ClusterAdmin@example.com",
+          "ssh":  [ { "nodeTypes": ["controller", "login", "compute"] } ],
+          "sudo": [ { "nodeTypes": ["controller", "login", "compute"] } ] },
+        { "name": "ml-researchers@example.com",
+          "ssh":  [ { "nodeTypes": ["login", "compute"] } ] }
+      ]
+    }
+  }
 }
 ```
 
-At runtime, `extensions.sh` loads `config.py` to resolve toggles and then invokes the relevant per-feature scripts (for example, `extensions/sssd.sh`, `extensions/shared_users.sh` or `add_users.sh`, `extensions/ssh.sh`, `extensions/sudoers.sh`) on every node.
+You can combine both sources — place `localUsers` and `ldap` side by side under `userSources` — to run directory-backed users alongside local administrator or partner-lab accounts in one configuration. Set `useFullyQualifiedNames` to `ENABLED` to avoid collisions between local and directory usernames.
 
-**For SSSD with Active Directory or LDAP (recommended for enterprise)** — set `Config.enable_sssd = True` and configure the `SssdConfig` block. SSSD authenticates users and resolves group membership against your corporate directory (Active Directory, OpenLDAP, FreeIPA); UID/GID values come from the directory's `uidNumber` and `gidNumber` attributes.
+#### Installing and managing the extension
 
-```python
-class SssdConfig:
-    domain = "default"
-    ldap_uri = "ldaps://nlb-ds-xyzxyz.elb.us-west-2.amazonaws.com"
-    ldap_search_base = "dc=hyperpod,dc=abc123,dc=com"
-    ldap_default_bind_dn = "CN=ReadOnly,OU=Users,OU=hyperpod,DC=hyperpod,DC=abc123,DC=com"
-    ldap_default_authtok_type = "obfuscated_password"
-    ldap_default_authtok = "placeholder"      # obfuscated password (or Secrets Manager ARN)
-    ssh_auth_method = "publickey"
-    override_homedir = "/fsx/%u"              # home on shared FSx
+HyperPod exposes six cluster-extension APIs: `CreateClusterExtension`, `UpdateClusterExtension`, `DeleteClusterExtension`, `DescribeClusterExtension`, `ListClusterExtensions`, and `ListClusterExtensionVersions` (from installing an extension to listing the versions you can upgrade to). Updates send only the settings you want to change, and HyperPod merges them into the stored configuration — there is no need to restate the whole roster on every change.
 
-    # Group names allowed to SSH per node role
-    ssh_allow_groups = {
-        "controller": ["ClusterAdmin", "ubuntu"],
-        "compute":    ["ClusterAdmin", "ClusterDev", "ubuntu"],
-        "login":      ["ClusterAdmin", "ClusterDev", "ubuntu"],
-    }
-    # Groups that get sudo per node role
-    sudoers_groups = {
-        "controller": ["ClusterAdmin", "ClusterDev"],
-        "compute":    ["ClusterAdmin", "ClusterDev"],
-        "login":      ["ClusterAdmin", "ClusterDev"],
-    }
+You can also manage everything from the SageMaker AI console. The cluster's **Extensions** tab lists each extension with its status, version, and ARN, and is where you install a new one; choosing **Manage users** on the user management extension opens the cluster's **Users** tab, where you add, edit, and remove groups and users and set which node types each group can sign in to and use `sudo` on.
+
+![Extensions tab showing the sagemaker-user-management extension Active](images/user-mgmt/extensions-tab.png)
+
+![Users tab for managing groups and users](images/user-mgmt/users-tab.png)
+
+An extension's status is `Creating` or `Updating` while a change rolls out, `Active` when every node runs the requested version and settings with no reported problems, and `Degraded` when some nodes fail or report a problem. Problems that surface only on a node — such as a UID already in use — appear in the `Health` field of `describe-cluster-extension`, grouped by cause with a code, a message, and a count of affected nodes, so you can see where to look without signing in to each node:
+
+```json
+{
+    "NodeSummary": { "TotalCount": 19, "ActiveCount": 19 },
+    "Health": { "Issues": [] }
+}
 ```
 
-`extensions/sssd.sh` runs on every node and installs `/etc/sssd/sssd.conf` with `access_provider = ldap`, `ldap_access_order = expire`, `ldap_account_expire_policy = ad`, so a user disabled in AD is locked out of the cluster. Adding a new user or changing a team membership happens in the directory — no SSH to each node, no CSV to re-upload.
+![describe-cluster-extension status and per-node health](images/user-mgmt/extension-health.png)
 
-**For SSSD with Entra ID** — same `enable_sssd` path, with an LDAPS front-end to Entra. Entra ID doesn't natively expose LDAP, so this typically means standing up Entra Domain Services or a self-managed LDAP proxy that reads Entra via Microsoft Graph. The `SssdConfig` block above is unchanged; only `ldap_uri` and `ldap_search_base` point at the LDAPS gateway. The user and group POSIX attributes (`uidNumber`, `gidNumber`, `memberOf`) must be populated on each Entra user object (Microsoft Entra schema extensions or the built-in POSIX attributes with Entra Domain Services satisfy this). Note that Entra Domain Services is a Microsoft-managed service with its own hourly billing, replica-set configuration, and private connectivity requirements (private endpoint, Site-to-Site VPN, or ExpressRoute to your cluster VPC); account for these before adopting this option.
+<!-- TODO (screenshot): capture describe-cluster-extension output (or the console status panel) showing Active status with ActiveCount == TotalCount and an empty Health.Issues list. -->
 
-**For local POSIX users (no corporate directory)** — set `ExtensionsConfig.enable_shared_users = True` and ship a `shared_users.txt` CSV in the bundle:
+#### When to use lifecycle scripts instead
 
-```csv
-username,uid,home-directory
-user1-teama,20001,/fsx/user1-teama
-user2-teamb,30001,/fsx/user2-teamb
-```
+Use the managed extension for software that almost every cluster needs and that must match on every node — user accounts with consistent IDs and access rules are a textbook case. Use lifecycle scripts or a custom AMI for software that is specific to your organization, such as security agents, license servers, or a bespoke storage layout. The two approaches can coexist, but **each component should have exactly one owner** — don't manage the same user through both a lifecycle script and the extension, because competing configurations cause conflicts. If you already provision users from scripts, you can migrate one capability at a time, keeping the same usernames and UIDs; scripts and the extension can run side by side during the move.
 
-`extensions/add_users.sh` runs on every node and creates each user with the specified UID and home directory, provisioning `/fsx/<username>` with mode 750. It is idempotent — re-executing on an existing cluster adds new users and skips existing ones — and it refuses to run when `enable_sssd = True`, so it cannot shadow a directory identity.
-
-Team-group membership is applied by adding `usermod -aG <group> <user>` steps alongside user creation (for example, as a thin wrapper or follow-on step inside the same extensions bundle). The CSV file and group assignments typically live in Git or in your extensions S3 bucket, giving an auditable change history.
-
-Choose Path B when you have a small, relatively stable user base and prefer file-based configuration oe when you already run a curated extensions bundle.
-
-#### Summary
-
-| Path | Mechanism | Delivery | Best for |
-|---|---|---|---|
-| A | `sagemaker-user-management` Extensions API (`localUsers` and/or `activeDirectory`) | `create-cluster-extension` / `update-cluster-extension`; cluster record is source of truth | New deployments; declarative API; mixing local admins with directory-federated users |
-| B — `enable_sssd` | `extensions/sssd.sh` + `SssdConfig` | S3 bundle via `OnInitComplete` | Already running an extensions scripts; need script-level control over SSSD |
-| B — `enable_shared_users` | `extensions/shared_users.sh` (or `add_users.sh`) + `shared_users.txt` | S3 bundle via `OnInitComplete` | Smaller clusters, no corporate directory, file-based IaC workflow |
-
-With either path, UID/GID stability is guaranteed: Path A pins UIDs explicitly in the inline roster or inherits them from AD's `uidNumber`; Path B pins UIDs via `shared_users.txt` or `uidNumber` under SSSD. Home directories live on FSx with mode 750 by default (switch to 700 if you need complete isolation between team members), and the SSH / sudo policy is enforced per node role.
-<br> Learn more on user management at: [User management on a SageMaker HyperPod Slurm cluster](https://docs.aws.amazon.com/sagemaker/latest/dg/sagemaker-hyperpod-slurm-user-management.html)
+Learn more: the announcement blog [Introducing managed cluster extensions for observability and user management in Amazon SageMaker HyperPod Slurm](https://aws.amazon.com/blogs/machine-learning/introducing-managed-cluster-extensions-for-observability-and-user-management-in-amazon-sagemaker-hyperpod-slurm/), the Developer Guide [Cluster extensions for Amazon SageMaker HyperPod Slurm clusters](https://docs.aws.amazon.com/sagemaker/latest/dg/sagemaker-hyperpod-slurm-extensions.html), and [User management on a SageMaker HyperPod Slurm cluster](https://docs.aws.amazon.com/sagemaker/latest/dg/sagemaker-hyperpod-slurm-user-management.html).
 
 ### Operator Privileges: Group-based sudo
 
@@ -287,10 +248,7 @@ Multi-tenant clusters typically need three tiers of Linux privilege:
 
 Team-lead groups are **supplementary** — a user's primary GID stays with their team (`TeamA`), and they are added to `TeamA-leads` as an additional group. Promoting or demoting a lead is a single `usermod -aG` / `gpasswd -d` operation without disturbing their team membership.
 
-Install the following drop-in on every cluster node at `/etc/sudoers.d/multi-tenant` (owner `root:root`, mode `0440`). Install it via one of the two paths from the previous section:
-
-- **With self-hosted extensions scripts (Path B):** `extensions.sh` reads `config.py` on each node during `OnInitComplete` and, when `enable_sudoers_config = True`, invokes a per-feature step (for example, `extensions/sudoers.sh`) to write the drop-in — analogous to how it invokes `extensions/shared_users.sh` (or `add_users.sh`) and the SSSD step.
-- **With the managed Extensions API (Path A):** the equivalent policy is declared via the `activeDirectory.sudoersGroups` field (per node role) on the `sagemaker-user-management` extension; the framework writes the sudoers drop-in on every node and converges new nodes automatically.
+Install the following drop-in on every cluster node at `/etc/sudoers.d/multi-tenant` (owner `root:root`, mode `0440`). With the managed `sagemaker-user-management` extension, you don't write this file by hand — the equivalent policy is declared as a group's `sudo` rule (naming the `nodeTypes` where the group gets passwordless `sudo`) on the `localUsers` or `ldap` source, and HyperPod applies it to every node, converging new nodes automatically. The explicit drop-in below is shown for reference and for the lifecycle-script path, where `sudo` is configured outside the managed extension:
 
 ```
 # Full sudo for the Admin group
@@ -331,7 +289,7 @@ With this configuration:
 - Users in the `TeamB` Linux group can only submit jobs to `partition-team-b`.
 - Attempting to submit a job to another team's partition results in a Slurm permission error.
 
-> **Note on group membership and cache refresh:** `slurmctld` caches the per-partition list of permitted user IDs resolved from `AllowGroups` and only refreshes it on daemon restart, `scontrol reconfigure`, or when the partition's `AllowGroups` value is reassigned. After adding or removing users from a team group — regardless of which path you used (the Extensions API's `userSources`, SSSD via self-hosted extensions scripts, local users via `shared_users.txt`, etc.) — run `sudo scontrol reconfigure` on the controller so the new membership takes effect for partition access.
+> **Note on group membership and cache refresh:** `slurmctld` caches the per-partition list of permitted user IDs resolved from `AllowGroups` and only refreshes it on daemon restart, `scontrol reconfigure`, or when the partition's `AllowGroups` value is reassigned. After adding or removing users from a team group — whether through the managed `sagemaker-user-management` extension or a lifecycle script — run `sudo scontrol reconfigure` on the controller so the new membership takes effect for partition access.
 
 This provides workload isolation that is conceptually similar to namespace-scoped RBAC in the EKS architecture. Each team can only consume resources from their designated partition, and they cannot interfere with or observe jobs running in another team's partition.
 
@@ -403,7 +361,7 @@ In a multi-tenant cluster, knowing *who used what* is as important as enforcing 
 Each team maps to a Linux group (`TeamA`, `TeamB`), and the same team names are used as Slurm accounts, creating a clean identity chain from the IdP down to accounting records:
 
 ```
-Identity source (Extensions API `userSources`, SSSD/LDAP, or `shared_users.txt`)
+Identity source (managed user management extension: `localUsers` or `ldap`)
     → Linux group TeamA (GID 2001)
         → Slurm account teama
             → sacct records: Account=teama, User=user1-teama
@@ -517,7 +475,7 @@ Learn more: [SageMaker HyperPod cluster resources monitoring](https://docs.aws.a
 
 ## Conclusion
 
-This post presented a reference architecture for building multi-tenant environments on Amazon SageMaker HyperPod with Slurm. By combining AWS IAM Identity Center for authentication (with `SSMSessionRunAs` for identity continuity), a flexible identity-source story for Linux user and group provisioning (managed `sagemaker-user-management` Extensions API, or self-hosted extensions scripts for SSSD or local POSIX users), Linux users and groups on the cluster for POSIX-level access control, and Slurm partitions with `AllowGroups` for workload isolation, organizations can enable multiple teams to securely and efficiently share a single HyperPod Slurm cluster.
+This post presented a reference architecture for building multi-tenant environments on Amazon SageMaker HyperPod with Slurm. By combining AWS IAM Identity Center for authentication (with `SSMSessionRunAs` for identity continuity), the managed `sagemaker-user-management` cluster extension for declarative Linux user and group provisioning, Linux users and groups on the cluster for POSIX-level access control, and Slurm partitions with `AllowGroups` for workload isolation, organizations can enable multiple teams to securely and efficiently share a single HyperPod Slurm cluster.
 
 The Slurm architecture provides a natural multi-tenancy model through Linux's well-established user/group permission system. The approach leverages familiar Linux primitives — making it straightforward for organizations with existing HPC expertise to adopt.
 
@@ -531,7 +489,7 @@ While this approach requires assembling and configuring multiple components, the
 
 Users in the Slurm architecture connect to the cluster's login nodes via AWS Systems Manager (SSM) sessions. As a best practice, users should connect to dedicated login nodes rather than the head node — login nodes are designed to handle interactive user sessions and job submission, while the head node should be reserved for cluster management and Slurm controller operations. SSM provides a managed, secure connection without requiring inbound firewall rules or SSH key management.
 
-> **Note:** SSM maps the incoming identity to a Linux user via the `SSMSessionRunAs` attribute. For this to succeed, the Linux user must already exist on the target node at the time of the session. Team users are provisioned by whichever path you chose (the managed `sagemaker-user-management` Extensions API, or self-hosted extensions scripts — see "User Provisioning: Choose Your Identity Source" above). Operators or admins who are not covered by your tenant user source — such as cluster bootstrap engineers or on-call administrators — must have their Linux accounts created out-of-band (for example, as a `localUsers` entry on the Extensions API, as a bootstrap step in the extensions scripts, or a one-time `useradd` on all nodes) before their first SSM session.
+> **Note:** SSM maps the incoming identity to a Linux user via the `SSMSessionRunAs` attribute. For this to succeed, the Linux user must already exist on the target node at the time of the session. Team users are provisioned by the managed `sagemaker-user-management` extension (see "User Provisioning with the Managed User Management Extension" above). Operators or admins who are not covered by your tenant user source — such as cluster bootstrap engineers or on-call administrators — must have their Linux accounts created out-of-band (for example, as a `localUsers` entry on the extension, or via a lifecycle script) before their first SSM session.
 
 ### SSMSessionRunAs Configuration
 
@@ -584,10 +542,7 @@ A TeamA user can SSH into the login node and into compute-team-a nodes, but not 
 
 ### Configuration
 
-The script `scripts/configure_sshd_multi_tenant.sh` writes `/etc/ssh/sshd_config.d/50-multi-tenant.conf` with the correct `AllowGroups` value for the node's role, then restarts `sshd`. The node role is auto-detected from `/opt/ml/config/resource_config.json` (or falls back to hostname pattern match). Install it via one of the two paths from "User Provisioning: Choose Your Identity Source":
-
-- **With self-hosted extensions scripts (Path B):** `extensions.sh` reads `config.py` on each node during `OnInitComplete` and, when `enable_ssh_config = True`, invokes `extensions/ssh.sh` to write the role-appropriate `AllowGroups` drop-in and restart `sshd`.
-- **With the managed Extensions API (Path A):** the equivalent is declared via the `activeDirectory.sshAllowGroups` field (per node role: `controller`, `login`, `compute`) on the `sagemaker-user-management` extension; the framework writes the sshd drop-in on every node and converges new nodes automatically.
+The script `scripts/configure_sshd_multi_tenant.sh` writes `/etc/ssh/sshd_config.d/50-multi-tenant.conf` with the correct `AllowGroups` value for the node's role, then restarts `sshd`. The node role is auto-detected from `/opt/ml/config/resource_config.json` (or falls back to hostname pattern match). With the managed `sagemaker-user-management` extension, you don't install this script — SSH access is declared per group as an `ssh` rule naming the `nodeTypes` (`controller`, `login`, `compute`) where the group's members may sign in, and HyperPod writes the equivalent `sshd` configuration on every node and converges new nodes automatically. The script below is shown for reference and for the lifecycle-script path:
 
 ```
 AllowGroups Admin TeamA                   # example for compute-team-a
@@ -664,7 +619,7 @@ To simplify the deployment of this multi-tenant architecture, we recommend an in
 
 - The team IAM role with appropriate policies and trust relationships
 - The Identity Center permission set with SSM-specific policies for the team
-- Linux user and group provisioning on cluster nodes via the chosen path (managed `sagemaker-user-management` Extensions API, or self-hosted extensions scripts with `enable_sssd` or `enable_shared_users` — see "User Provisioning: Choose Your Identity Source")
+- Linux user and group provisioning on cluster nodes via the managed `sagemaker-user-management` cluster extension (or lifecycle scripts / a custom AMI for organization-specific needs — see "User Provisioning with the Managed User Management Extension")
 - Slurm partition configuration with `AllowGroups` directives
 - Slurm accounting entries (accounts and user associations)
 - Storage directories on the shared file system with appropriate ownership and permissions
@@ -955,7 +910,7 @@ This appendix documents the current limitations and gaps identified in the multi
 
 ## Gap 1: Managed Linux User/Group Provisioning from Domain Configuration
 
-**Current state:** The creation of Linux users and groups on the HyperPod Slurm cluster nodes based on the SageMaker Domain configuration is currently achieved through custom lifecycle scripts or self-hosted extensions scripts. There is no managed implementation that automatically provisions Linux users and groups from the domain's `CustomPosixUserConfig` settings, or that keeps them in sync as user profiles are added, modified, or removed from the domain.
+**Current state:** The creation of Linux users and groups on the HyperPod Slurm cluster nodes based on the SageMaker Domain configuration is currently achieved through the managed `sagemaker-user-management` extension or custom lifecycle scripts. There is no managed implementation that automatically provisions Linux users and groups from the domain's `CustomPosixUserConfig` settings, or that keeps them in sync as user profiles are added, modified, or removed from the domain.
 
 **Impact:** Administrators must build and maintain custom automation to translate SageMaker Domain user profiles into Linux identities on every cluster node. When a new user is onboarded to a domain or an existing user's POSIX configuration changes, the cluster nodes do not automatically reflect these changes — requiring manual intervention or custom event-driven pipelines. This creates operational overhead and introduces risk of drift between the authoritative identity source (the SageMaker Domain) and the cluster's local user database.
 
